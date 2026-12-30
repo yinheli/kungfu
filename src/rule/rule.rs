@@ -1,6 +1,5 @@
 use anyhow::Error;
 use arc_swap::ArcSwap;
-use rayon::prelude::*;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -46,14 +45,18 @@ impl Rules {
         let data = self.data.load();
 
         data.exclude_matchers
-            .par_iter()
+            .iter()
             .any(|m| m.match_domain(domain).is_some())
     }
 
     pub fn find_domain_rule(&self, domain: &str) -> Option<MatchedRule> {
         let data = self.data.load();
 
-        data.domain_matchers.par_iter().find_map_any(|m| {
+        // Config-order first match. par_iter().find_map_any() returned whichever
+        // matching rule a worker thread found first, so overlapping rules with
+        // different targets (e.g. an exact domain listed before *.google.com)
+        // resolved non-deterministically.
+        data.domain_matchers.iter().find_map(|m| {
             let target = m.target.as_ref()?;
             let matched_value = m.match_domain(domain)?.into_owned();
 
@@ -68,7 +71,7 @@ impl Rules {
     pub fn find_dns_cidr_rule(&self, ip: &IpAddr) -> Option<MatchedRule> {
         let data = self.data.load();
 
-        data.dns_cidr_matchers.par_iter().find_map_any(|m| {
+        data.dns_cidr_matchers.iter().find_map(|m| {
             let target = m.target.as_ref()?;
             let matched_value = m.match_cidr(ip)?.into_owned();
 
@@ -83,7 +86,7 @@ impl Rules {
     pub fn find_route_rule(&self, ip: &IpAddr) -> Option<MatchedRule> {
         let data = self.data.load();
 
-        data.route_matchers.par_iter().find_map_any(|m| {
+        data.route_matchers.iter().find_map(|m| {
             let target = m.target.as_ref()?;
             let matched_value = m.match_cidr(ip)?.into_owned();
 
@@ -164,5 +167,36 @@ impl Default for Rules {
         Self {
             data: ArcSwap::new(Arc::new(data)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn domain_rule(target: &str, values: &[&str]) -> RuleConfig {
+        RuleConfig {
+            rule_type: RuleType::Domain,
+            target: Some(target.to_string()),
+            values: values.iter().map(|v| v.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn first_matching_domain_rule_wins() {
+        let rules = Rules::new(vec![
+            domain_rule("specific", &["gemini.google.com"]),
+            domain_rule("wildcard", &["*.google.com"]),
+        ])
+        .unwrap();
+
+        for _ in 0..1000 {
+            let matched = rules.find_domain_rule("gemini.google.com").unwrap();
+            assert_eq!(matched.target, "specific");
+            assert_eq!(matched.matched_value, "gemini.google.com");
+        }
+
+        let matched = rules.find_domain_rule("www.google.com").unwrap();
+        assert_eq!(matched.target, "wildcard");
     }
 }
