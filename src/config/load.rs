@@ -107,27 +107,26 @@ fn load_all_rule_configs(rules_dir: PathBuf) -> Result<Vec<RuleConfig>, Error> {
         return Ok(vec![]);
     }
 
+    let mut paths: Vec<PathBuf> = fs::read_dir(rules_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|it| it.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .map(|it| it.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| matches!(e.to_lowercase().as_str(), "yaml" | "yml"))
+                .unwrap_or(false)
+        })
+        .collect();
+    // fs::read_dir order is filesystem-dependent; sort so rule precedence
+    // (first match wins) is identical on every node.
+    paths.sort();
+
     let mut configs = vec![];
-
-    for item in fs::read_dir(rules_dir).unwrap() {
-        if let Ok(ref it) = item {
-            if !it.file_type().unwrap().is_file() {
-                continue;
-            }
-
-            if let Some(ext) = it.path().extension() {
-                let ext = ext.to_str().unwrap().to_lowercase();
-                let ext = ext.as_str();
-                match ext {
-                    "yaml" | "yml" => {
-                        let cs = load_rule_config_file(item.unwrap().path())?;
-                        if let Some(mut cs) = cs {
-                            configs.append(&mut cs);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+    for path in paths {
+        if let Some(mut cs) = load_rule_config_file(path)? {
+            configs.append(&mut cs);
         }
     }
 
